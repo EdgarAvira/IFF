@@ -2,6 +2,8 @@
 
 A personal list of players for WoW: Forever 1.60.1 (`## Interface: 16001`). Slash command `/iff`. No libraries.
 
+What's new in each version is listed in `CHANGELOG.md`.
+
 Each player is **Friendly** (green), **Hostile** (orange), or **Kill on Sight / KOS** (red). You can list anyone; same-faction players can only be Friendly or Hostile (the `K` button and KOS menu entries are hidden, and KOS is clamped to Hostile). Auto-add on a kill or death is opposing-faction only, so duels and FFA are ignored.
 
 IFF also records Kills (times you killed them) and Deaths (times they killed you) — those numbers are not editable — plus race, gender, class, level, guild, and an optional note when it sees the player.
@@ -84,7 +86,7 @@ The list's **Options** button, or right-click the minimap button, has:
 - Minimap button show/hide and lock
 - Danger Zone > Nuke the List...
 
-A two-line footer, `List memory: ~12 KB` and `Addon memory: 184 KB`, refreshes when Options opens and every 2 seconds while it stays open. The list figure is an estimate (labeled `~`). Addon memory is only scanned while Options is open.
+A two-line footer, `List memory: ~12 KB` and `Addon memory: 184 KB`, refreshes when Options opens and about once a second while it stays open. The list figure is an estimate (labeled `~`). Addon memory is only scanned while Options is open.
 
 ## Slash commands
 

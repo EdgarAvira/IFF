@@ -2,7 +2,7 @@
 ## Title: Identification Friend or Foe
 ## Notes: Identification Friend or Foe (IFF) - personal Friendly / Hostile / Kill on Sight list with kill counters, nearby toasts and target-menu entries.
 ## Author: personal
-## Version: 1.3.0
+## Version: 1.3.1
 ## Category: PvP
 ## SavedVariables: IFFDB, KillOnSightDB
 ## SavedVariablesPerCharacter: IFFCharDB, KillOnSightCharDB
