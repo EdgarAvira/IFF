@@ -36,7 +36,25 @@ ns.NOTE_MAX = 255
 local db, opts                       -- IFFDB, IFFDB.o
 local byGUID = {}                    -- runtime index (rebuilt on load)
 local seen, seenN = {}, 0            -- recently seen opposing-faction players: guid -> {full, faction}
-local lastToast, recentCredit = {}, {}
+local lastToast, recentCredit, lastAnnounce, lastKosAlert = {}, {}, {}, {}
+-- Per-key timestamps. Prune expired entries so a long session cannot grow them without bound.
+local lastThrottlePrune = 0
+local function PruneMap(t, now, window)
+	for k, ts in pairs(t) do
+		if type(ts) == "number" and now - ts >= window then t[k] = nil end
+	end
+end
+local function PruneThrottles(now)
+	now = now or (GetTime and GetTime() or 0)
+	if now - lastThrottlePrune < 30 then return end
+	lastThrottlePrune = now
+	local thr = (opts and tonumber(opts.thr)) or 300
+	if thr < 10 then thr = 10 end
+	PruneMap(lastToast, now, thr)
+	PruneMap(lastAnnounce, now, 60)
+	PruneMap(lastKosAlert, now, 60)
+	PruneMap(recentCredit, now, 5)
+end
 local lastHostile = { t = 0 }
 local myGUID, myFaction
 local honorPat, raceFaction
@@ -386,28 +404,32 @@ function ns.HasCounters(e)
 end
 
 -- "Human <gender icon> Warrior" (class part class-colored when colored is true); "" when nothing is known
+local traitParts = {}
 function ns.TraitText(e, colored)
-	local parts = {}
-	if e[RACE] then parts[#parts + 1] = ns.RaceShort(e[RACE]) end
-	if e[SEX] then parts[#parts + 1] = ns.GenderMarkup(e[SEX]) end
+	wipe(traitParts)
+	if e[RACE] then traitParts[#traitParts + 1] = ns.RaceShort(e[RACE]) end
+	if e[SEX] then traitParts[#traitParts + 1] = ns.GenderMarkup(e[SEX]) end
 	if e[CLASS] then
 		local c = ns.ClassName(e[CLASS], e[SEX])
 		local col = colored and type(RAID_CLASS_COLORS) == "table" and RAID_CLASS_COLORS[e[CLASS]]
 		if col and col.colorStr then c = "|c" .. col.colorStr .. c .. "|r" end
-		parts[#parts + 1] = c
+		traitParts[#traitParts + 1] = c
 	end
 	local lvl = ns.LevelText(e)
-	if lvl ~= "" then parts[#parts + 1] = lvl end
-	return table.concat(parts, " ")
+	if lvl ~= "" then traitParts[#traitParts + 1] = lvl end
+	return table.concat(traitParts, " ")
 end
 
 -- Class icon for the Recent window: Forever's classicon-<class> atlas (GetClassAtlas,
 -- Blizzard_SharedXML/SharedConstants.lua:44), else Interface\TargetingFrame\UI-Classes-Circles
 -- with CLASS_ICON_TCOORDS. Returns atlas, or nil, file, coords. Nil if class is unknown.
+local classIconCache = {} -- token -> { atlas, file, coords } or false
 function ns.ClassIcon(classTok)
 	if type(classTok) ~= "string" or classTok == "" then return end
-	local seen = {}
-	local cands = {}
+	local hit = classIconCache[classTok]
+	if hit == false then return end
+	if hit then return hit[1], hit[2], hit[3] end
+	local seen, cands = {}, {}
 	if GetClassAtlas then
 		cands[#cands + 1] = GetClassAtlas(classTok)
 		local low = classTok:lower()
@@ -422,12 +444,19 @@ function ns.ClassIcon(classTok)
 			if type(a) == "string" and a ~= "" and not seen[a] then
 				seen[a] = true
 				local okc, r = pcall(info, a)
-				if okc and r then return a end
+				if okc and r then
+					classIconCache[classTok] = { a }
+					return a
+				end
 			end
 		end
 	end
 	local coords = CLASS_ICON_TCOORDS and (CLASS_ICON_TCOORDS[classTok] or CLASS_ICON_TCOORDS[classTok:upper()])
-	if coords then return nil, "Interface\\TargetingFrame\\UI-Classes-Circles", coords end
+	if coords then
+		classIconCache[classTok] = { nil, "Interface\\TargetingFrame\\UI-Classes-Circles", coords }
+		return nil, "Interface\\TargetingFrame\\UI-Classes-Circles", coords
+	end
+	classIconCache[classTok] = false
 end
 function ns.ApplyClassIcon(tex, classTok)
 	if not tex then return end
@@ -623,19 +652,32 @@ function ns.RecentMax()
 	return 25
 end
 -- Hard cap: at most 50 entries keep a last-seen time. Oldest beyond that are cleared (they stay on the list).
+local cullList = {}
+local function CullSeenSort(a, b) return (a[SEEN] or 0) > (b[SEEN] or 0) end
 function ns.CullRecents()
 	local ents = db and db.p
 	if not ents then return 0 end
-	local cap, list = ns.RECENT_STORE_CAP, {}
+	local cap = ns.RECENT_STORE_CAP
+	wipe(cullList)
 	for _, e in pairs(ents) do
-		if e[SEEN] then list[#list + 1] = e end
+		if e[SEEN] then cullList[#cullList + 1] = e end
 	end
-	if #list <= cap then return 0 end
-	table.sort(list, function(a, b) return (a[SEEN] or 0) > (b[SEEN] or 0) end)
+	if #cullList <= cap then return 0 end
+	table.sort(cullList, CullSeenSort)
 	local n = 0
-	for i = cap + 1, #list do
-		list[i][SEEN] = nil
+	for i = cap + 1, #cullList do
+		cullList[i][SEEN] = nil
 		n = n + 1
+	end
+	return n
+end
+-- Drop stored recent sightings (lastSeen) only. Players stay on the main list.
+function ns.ClearRecents()
+	local ents = db and db.p
+	if not ents then return 0 end
+	local n = 0
+	for _, e in pairs(ents) do
+		if e[SEEN] then e[SEEN] = nil; n = n + 1 end
 	end
 	return n
 end
@@ -681,13 +723,13 @@ end
 
 -- "Name is Kill on Sight (Kills 1, Deaths 3) - Note: ...". Counters omitted for same-faction players. At most once per 60 s per player, counted from the
 -- last message actually printed (any trigger); calls inside the window are dropped and don't extend it.
-local lastAnnounce = {}
 function ns.Announce(key)
 	local e = key and db.p[key]
 	if not e then return end
 	local now = GetTime()
 	if now - (lastAnnounce[key] or -1e9) < 60 then return end
 	lastAnnounce[key] = now
+	PruneThrottles(now)
 	local note = e[NOTE] and (" - Note: " .. ns.NoteChat(e[NOTE])) or ""
 	local counters = ns.HasCounters(e) and (" (Kills %d, Deaths %d)"):format(e[3], e[2]) or ""
 	Print(("%s is %s%s%s."):format(NamedE(e), ns.Color(e[1], ns.DLONG[e[1]]), counters, note))
@@ -826,6 +868,7 @@ local function Credit(key)
 	local now = GetTime()
 	if now - (recentCredit[key] or -100) < 5 then return end
 	recentCredit[key] = now
+	PruneThrottles(now)
 	e[3] = e[3] + 1
 	ns.Seen(e)
 	Print(("You killed %s (Kills %d, Deaths %d)."):format(ns.Color(e[1], NamedE(e)), e[3], e[2]))
@@ -1025,12 +1068,12 @@ function ns.RestoreSoundVolume()
 	savedSFX = nil
 end
 local lastPreview = -1e9
-local lastKosAlert = {}
 local function KitID(key)
 	if not key or key == "None" then return end
 	return SOUNDKIT and SOUNDKIT[key]
 end
 -- Play the configured (or given) kit at the slider volume. preview=true uses a short throttle.
+local playSoundOpts = { soundKitID = 0, forceNoDuplicates = true, volumeOverride = 1 }
 function ns.PlayKOSSound(key, preview)
 	key = key or ns.KOSSoundKey()
 	if key == "None" then return end
@@ -1046,11 +1089,10 @@ function ns.PlayKOSSound(key, preview)
 	local vol = volPct / 100
 	local played
 	if C_Sound and C_Sound.PlaySoundWithOptions then
-		local okc, success = pcall(C_Sound.PlaySoundWithOptions, {
-			soundKitID = kit,
-			forceNoDuplicates = true,
-			volumeOverride = vol,
-		})
+		playSoundOpts.soundKitID = kit
+		playSoundOpts.forceNoDuplicates = true
+		playSoundOpts.volumeOverride = vol
+		local okc, success = pcall(C_Sound.PlaySoundWithOptions, playSoundOpts)
 		played = okc and success ~= false
 	end
 	if not played and PlaySound then
@@ -1084,6 +1126,7 @@ function ns.AlertKOS(key)
 	local now = GetTime and GetTime() or 0
 	if now - (lastKosAlert[key] or -1e9) < 60 then return end
 	lastKosAlert[key] = now
+	PruneThrottles(now)
 	ns.PlayKOSSound(nil, false)
 end
 
@@ -1122,20 +1165,29 @@ function ns.EstimateListMemory()
 end
 -- scanAddon=true runs UpdateAddOnMemoryUsage (costly); only do that while Options is open.
 -- Two short lines so they fit the Options menu at 1.0 UI scale (a single long line was truncated).
+local memCache = {}
 function ns.MemoryFooterLines(scanAddon)
 	local bytes = ns.EstimateListMemory()
-	local addon = "?"
-	if scanAddon then
-		if UpdateAddOnMemoryUsage then pcall(UpdateAddOnMemoryUsage) end
-		local okc, kb = pcall(function()
-			if C_AddOns and C_AddOns.GetAddOnMemoryUsage then
-				return C_AddOns.GetAddOnMemoryUsage(ADDON)
-			end
-			if GetAddOnMemoryUsage then return GetAddOnMemoryUsage(ADDON) end
-		end)
-		if okc and type(kb) == "number" then addon = FmtMem(kb) end
+	if memCache.listBytes ~= bytes or not memCache.listStr then
+		memCache.listBytes = bytes
+		memCache.listStr = ("List memory: ~%s"):format(FmtMem(bytes / 1024))
 	end
-	return ("List memory: ~%s"):format(FmtMem(bytes / 1024)), ("Addon memory: %s"):format(addon)
+	if not scanAddon then
+		return memCache.listStr, "Addon memory: ?"
+	end
+	if UpdateAddOnMemoryUsage then pcall(UpdateAddOnMemoryUsage) end
+	local okc, kb = pcall(function()
+		if C_AddOns and C_AddOns.GetAddOnMemoryUsage then
+			return C_AddOns.GetAddOnMemoryUsage(ADDON)
+		end
+		if GetAddOnMemoryUsage then return GetAddOnMemoryUsage(ADDON) end
+	end)
+	local addon = (okc and type(kb) == "number") and FmtMem(kb) or "?"
+	if memCache.addonKb ~= kb or not memCache.addonStr then
+		memCache.addonKb = kb
+		memCache.addonStr = ("Addon memory: %s"):format(addon)
+	end
+	return memCache.listStr, memCache.addonStr
 end
 function ns.MemoryFooter(scanAddon)
 	return ns.MemoryFooterLines(scanAddon)
@@ -1165,6 +1217,7 @@ local function Check(unit, canToast, nameplate)
 	local now = GetTime()
 	if now - (lastToast[key] or -1e9) < opts.thr then return end
 	lastToast[key] = now -- seeing them via target/mouseover also suppresses a toast for a while
+	PruneThrottles(now)
 	if canToast and ns.Toast then ns.Toast(e) end
 end
 
@@ -1502,6 +1555,13 @@ function ns.DebugCmd(rest)
 		if dumped == 0 then Print("  no visible rows") end
 		return
 	end
+	if rest == "mem" or rest == "memory" then
+		-- Manual check only: collect, then measure. Never run a full GC in normal use.
+		if collectgarbage then collectgarbage("collect") end
+		local listLine, addonLine = ns.MemoryFooterLines(true)
+		Print("|cff88ccff[debug mem]|r after collectgarbage: " .. addonLine .. "  " .. listLine)
+		return
+	end
 	if rest ~= "" then
 		Print("Unknown debug command. See /iff help.")
 		return
@@ -1530,6 +1590,7 @@ local function Help()
 	Print("/iff debug guild - GetGuildInfo on your target vs the stored guild")
 	Print("/iff debug gapfill - listed players with a GUID still missing race, class, gender or faction")
 	Print("/iff debug recent - click-to-target /targetexact macros on visible Recent rows")
+	Print("/iff debug mem - collect garbage, then print IFF addon memory and the list estimate")
 	Print("/iff recent [lock|click|friendly] - toggle the Recent Players window, its lock, click-through, Friendly rows")
 	Print("/iff ext - toggle extended scanning (party/raid members' targets)")
 	Print("/iff toastsize <50-200|reset> | buttonsize <50-200|reset> - size of the toast / target buttons in percent")

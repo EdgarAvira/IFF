@@ -37,3 +37,11 @@ Type them in the chat box. Send screenshots of the output if something looks wro
 /iff debug recent
     Shows the /targetexact command behind each visible Recent window row,
     to check click-to-target works with "Name Surname".
+
+/iff debug mem
+    Forces a Lua garbage collection, then prints IFF's addon memory and the
+    list-size estimate. Use this after opening and closing Options a few times
+    to confirm the Addon memory number returns to its normal range (it is
+    not a leak; uncollected garbage is counted until GC runs). Do not use this
+    as a regular command — the addon never forces a full GC during normal use.
+

@@ -466,7 +466,26 @@ local function NameTip(row)
 	GameTooltip:Show()
 end
 
--- Note popup (built on first use): multiline paragraph, max NOTE_MAX chars. Enter is a line break; Save stores the note; Escape cancels; empty clears.
+-- Close IFF windows on Escape without writing UISpecialFrames. CloseSpecialWindows
+-- (AddOnPost in TryHandleGameMenuEsc) iterates that table and :Hide()s each frame;
+-- inserting our name would taint a table the Esc path reads. We also never call
+-- RegisterGameMenuEscHandler (it would taint the handlers table read at
+-- Blizzard_GameMenuEsc.lua:99-101). Frames use OnKeyDown + SetPropagateKeyboardInput
+-- so non-ESC keys still reach the game.
+local function AttachEscClose(frame, closeFn)
+	if not frame or not frame.SetScript then return end
+	if frame.EnableKeyboard then frame:EnableKeyboard(true) end
+	frame:SetScript("OnKeyDown", function(self, key)
+		if key == "ESCAPE" then
+			if self.SetPropagateKeyboardInput then self:SetPropagateKeyboardInput(false) end
+			closeFn(self)
+		elseif self.SetPropagateKeyboardInput then
+			self:SetPropagateKeyboardInput(true)
+		end
+	end)
+end
+
+-- Note popup (built on first use): multiline paragraph, max NOTE_MAX chars. Enter is a line break; Save stores the note (empty clears); Escape cancels.
 local notePop
 local function UpdateNoteCount()
 	if not notePop or not notePop.count or not notePop.eb then return end
@@ -525,12 +544,33 @@ local function NotePopup(key, anchor)
 		save:SetPoint("BOTTOMRIGHT", -12, 10)
 		save:SetText("Save")
 		save:SetScript("OnClick", SaveNote)
+		save:SetScript("OnEnter", function(self)
+			if not GameTooltip then return end
+			GameTooltip:SetOwner(self, "ANCHOR_TOP")
+			GameTooltip:SetText("Save")
+			GameTooltip:AddLine("An empty note clears it.", 0.6, 0.6, 0.6)
+			GameTooltip:Show()
+		end)
+		save:SetScript("OnLeave", GameTooltip_Hide)
 		notePop.save = save
+		-- One bottom row left of Save: counter, then a short hint. No wrap; width stops at the button.
+		local count = notePop:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+		count:SetPoint("BOTTOMLEFT", 10, 14)
+		count:SetJustifyH("LEFT")
+		if count.SetWordWrap then count:SetWordWrap(false) end
+		notePop.count = count
 		local hint = notePop:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-		hint:SetPoint("BOTTOMLEFT", 10, 8); hint:SetText("Enter: new line  ·  Save: save  ·  Esc: cancel  ·  empty clears")
-		notePop.count = notePop:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-		notePop.count:SetPoint("BOTTOMLEFT", 10, 22)
+		hint:SetPoint("LEFT", count, "RIGHT", 8, 0)
+		hint:SetPoint("RIGHT", save, "LEFT", -8, 0)
+		hint:SetJustifyH("LEFT")
+		if hint.SetWordWrap then hint:SetWordWrap(false) end
+		if hint.SetMaxLines then hint:SetMaxLines(1) end
+		hint:SetText("Enter: new line  ·  Esc: cancel")
+		notePop.hint = hint
+		-- Give the editor the space the old two-line footer used.
+		scroll:SetHeight(108)
 		notePop:SetScript("OnHide", function(self) if self.eb and self.eb.ClearFocus then self.eb:ClearFocus() end; self.key = nil end)
+		AttachEscClose(notePop, function(self) self:Hide() end)
 	end
 	notePop.key = key
 	notePop.title:SetText("Note: " .. e[4])
@@ -734,9 +774,19 @@ end
 function ns.ListMetrics()
 	return L
 end
+local wcache = {}
 local function Layout(keys)
 	local m = list.measure
-	local function W(t) m:SetText(t); return math.ceil(m:GetStringWidth() or 0) end
+	wipe(wcache)
+	local function W(t)
+		t = t or ""
+		local w = wcache[t]
+		if w then return w end
+		m:SetText(t)
+		w = math.ceil(m:GetStringWidth() or 0)
+		wcache[t] = w
+		return w
+	end
 	local nameW, raceW, classW, levelW, guildW = W(HEAD.name), W(HEAD.race), W(HEAD.class), W(HEAD.level), W(HEAD.guild)
 	local ents = ns.Entries()
 	for i = 1, #keys do
@@ -810,7 +860,14 @@ local function Layout(keys)
 end
 
 
--- Confirm wiping every stored player. Accept is disabled until the user types NUKE. Escape/Cancel aborts.
+-- Confirm wiping every stored player. Own frame — never StaticPopup dialogs or
+-- StaticPopup_Show. Writing a dialog into that global taints keys that
+-- StaticPopup_Show copies onto StaticPopup1; later HandleAddonActionForbidden
+-- -> StaticPopup_Show reads StaticPopup1.heightPadding
+-- (Blizzard_SharedXML/LayoutFrame.lua:166 GetHeightPadding) and the forbidden
+-- action dialog itself is tainted. Escape/Cancel aborts; Accept stays disabled
+-- until the user types NUKE.
+local nukePop
 function ns.ShowNukeConfirm()
 	local n = 0
 	for _ in pairs(ns.Entries()) do n = n + 1 end
@@ -818,66 +875,99 @@ function ns.ShowNukeConfirm()
 		ns.Print("The list is already empty.")
 		return
 	end
-	StaticPopupDialogs = StaticPopupDialogs or {}
-	if not StaticPopupDialogs["IFF_NUKE_LIST"] then
-		StaticPopupDialogs["IFF_NUKE_LIST"] = {
-			text = "You are about to delete %s from your IFF list.\n\n|cffff2020This cannot be undone.|r\n\nType NUKE in the box below to enable Accept.",
-			button1 = ACCEPT or "Accept",
-			button2 = CANCEL or "Cancel",
-			hasEditBox = true,
-			maxLetters = 16,
-			hideOnEscape = true,
-			timeout = 0,
-			whileDead = true,
-			exclusive = true,
-			OnShow = function(self)
-				local eb = self.EditBox or self.editBox
-				if eb then
-					if eb.SetText then eb:SetText("") end
-					if eb.SetFocus then eb:SetFocus() end
-				end
-				local btn = self.button1 or self.Button1
-				if btn and btn.Disable then btn:Disable() end
-			end,
-			OnAccept = function(self)
-				local eb = self.EditBox or self.editBox
-				local typed = strtrim(string.upper((eb and eb.GetText and eb:GetText()) or ""))
-				if typed ~= "NUKE" then return false end
-				ns.NukeList()
-			end,
-			EditBoxOnTextChanged = function(self)
-				local popup = self.GetParent and self:GetParent()
-				if type(popup) ~= "table" then popup = self end
-				local typed = strtrim(string.upper((self.GetText and self:GetText()) or ""))
-				local btn = popup and (popup.button1 or popup.Button1)
-				if type(btn) ~= "table" then btn = nil end
-				if btn then
-					if typed == "NUKE" then
-						if btn.Enable then btn:Enable() end
-					else
-						if btn.Disable then btn:Disable() end
-					end
-				end
-			end,
-			EditBoxOnEnterPressed = function(self)
-				local typed = strtrim(string.upper((self.GetText and self:GetText()) or ""))
-				if typed == "NUKE" then
-					ns.NukeList()
-					if StaticPopup_Hide then StaticPopup_Hide("IFF_NUKE_LIST") end
-				end
-			end,
-			EditBoxOnEscapePressed = function(self)
-				if StaticPopup_Hide then StaticPopup_Hide("IFF_NUKE_LIST") end
-			end,
-			OnCancel = function() end,
-		}
+	if not nukePop then
+		nukePop = CreateFrame("Frame", "IFFNukeConfirm", UIParent, "BackdropTemplate")
+		nukePop:Hide()
+		nukePop:SetSize(420, 200)
+		nukePop:SetPoint("CENTER")
+		nukePop:SetFrameStrata("FULLSCREEN_DIALOG")
+		if nukePop.SetToplevel then nukePop:SetToplevel(true) end
+		nukePop:SetClampedToScreen(true)
+		nukePop:EnableMouse(true)
+		if nukePop.SetBackdrop then
+			nukePop:SetBackdrop({
+				bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
+				edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+				edgeSize = 12,
+				insets = { left = 3, right = 3, top = 3, bottom = 3 },
+			})
+			if nukePop.SetBackdropColor then nukePop:SetBackdropColor(0, 0, 0, 0.95) end
+		end
+		local title = nukePop:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+		title:SetPoint("TOP", 0, -16)
+		title:SetText("Nuke the List")
+		local body = nukePop:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+		body:SetPoint("TOPLEFT", 20, -40)
+		body:SetPoint("TOPRIGHT", -20, -40)
+		if body.SetJustifyH then body:SetJustifyH("CENTER") end
+		if body.SetWordWrap then body:SetWordWrap(true) end
+		nukePop.body = body
+		local hint = nukePop:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+		hint:SetPoint("CENTER", 0, 8)
+		hint:SetText("Type NUKE to confirm")
+		local eb = CreateFrame("EditBox", "IFFNukeEdit", nukePop, "InputBoxTemplate")
+		eb:SetSize(200, 20)
+		eb:SetPoint("CENTER", 0, -16)
+		if eb.SetAutoFocus then eb:SetAutoFocus(false) end
+		if eb.SetMaxLetters then eb:SetMaxLetters(16) end
+		nukePop.eb = eb
+		local function TypedOK()
+			return strtrim(string.upper((eb.GetText and eb:GetText()) or "")) == "NUKE"
+		end
+		local function SyncAccept()
+			local btn = nukePop.accept
+			if not btn then return end
+			if TypedOK() then
+				if btn.Enable then btn:Enable() end
+			else
+				if btn.Disable then btn:Disable() end
+			end
+		end
+		local function DoNuke()
+			if not TypedOK() then return end
+			nukePop:Hide()
+			ns.NukeList()
+		end
+		eb:SetScript("OnTextChanged", function() SyncAccept() end)
+		eb:SetScript("OnEnterPressed", function() DoNuke() end)
+		eb:SetScript("OnEscapePressed", function() nukePop:Hide() end)
+		local cancel = CreateFrame("Button", "IFFNukeCancel", nukePop, "UIPanelButtonTemplate")
+		cancel:SetSize(96, 22)
+		cancel:SetPoint("BOTTOMRIGHT", nukePop, "BOTTOM", -8, 16)
+		cancel:SetText(CANCEL or "Cancel")
+		cancel:SetScript("OnClick", function() nukePop:Hide() end)
+		nukePop.cancel = cancel
+		local accept = CreateFrame("Button", "IFFNukeAccept", nukePop, "UIPanelButtonTemplate")
+		accept:SetSize(96, 22)
+		accept:SetPoint("BOTTOMLEFT", nukePop, "BOTTOM", 8, 16)
+		accept:SetText(ACCEPT or "Accept")
+		accept:SetScript("OnClick", function() DoNuke() end)
+		nukePop.accept = accept
+		AttachEscClose(nukePop, function(self) self:Hide() end)
+		nukePop:SetScript("OnHide", function(self)
+			if self.eb and self.eb.ClearFocus then self.eb:ClearFocus() end
+			if self.eb and self.eb.SetText then self.eb:SetText("") end
+		end)
 	end
-	if StaticPopup_Show then
-		StaticPopup_Show("IFF_NUKE_LIST", n == 1 and "1 player" or (n .. " players"))
-	end
+	local count = n == 1 and "1 player" or (n .. " players")
+	nukePop.body:SetText("You are about to delete " .. count .. " from your IFF list.\n\n|cffff2020This cannot be undone.|r\n\nType NUKE in the box below to enable Accept.")
+	if nukePop.eb.SetText then nukePop.eb:SetText("") end
+	if nukePop.accept and nukePop.accept.Disable then nukePop.accept:Disable() end
+	nukePop:Show()
+	if nukePop.eb.SetFocus then nukePop.eb:SetFocus() end
 end
 
+-- One Options memory ticker at a time. Cancelled on close and before a new open
+-- so a missed SetClosedCallback cannot leave tickers stacked.
+local memTicker
+local function StopOptionsMem()
+	if memTicker then
+		if memTicker.Cancel then memTicker:Cancel() end
+		memTicker = nil
+	end
+end
 local function OptionsMenu(owner)
+	StopOptionsMem()
 	local o = ns.Opts()
 	local _, bo = BC()
 	MenuUtil.CreateContextMenu(owner, function(_, root)
@@ -891,7 +981,7 @@ local function OptionsMenu(owner)
 			local function SoundKey() return ns.KOSSoundKey and ns.KOSSoundKey() or (o.kosSound or "TELL_MESSAGE") end
 			local function SoundLabel() return ns.KOSSoundLabel and ns.KOSSoundLabel(SoundKey()) or "Whisper" end
 			local snd = root:CreateButton("KOS alert sound: " .. SoundLabel())
-			for _, rec in ipairs(ns.KOS_SOUNDS or { { key = "None", label = "None" }, { key = "TELL_MESSAGE", label = "Whisper" } }) do
+			for _, rec in ipairs(ns.KOS_SOUNDS) do
 				snd:CreateRadio(rec.label, function() return SoundKey() == rec.key end, function()
 					o.kosSound = rec.key
 					o.sound = rec.key ~= "None"
@@ -958,7 +1048,7 @@ local function OptionsMenu(owner)
 		do
 			local function MaxN() return ns.RecentMax and ns.RecentMax() or 25 end
 			local maxBtn = root:CreateButton("Recent max entries: " .. MaxN())
-			for _, n in ipairs(ns.RECENT_MAX_CHOICES or { 10, 25, 50 }) do
+			for _, n in ipairs(ns.RECENT_MAX_CHOICES) do
 				maxBtn:CreateRadio(tostring(n), function() return MaxN() == n end, function()
 					o.recentMax = n
 					if ns.RefreshRecent then ns.RefreshRecent() end
@@ -997,10 +1087,6 @@ local function OptionsMenu(owner)
 		root:CreateDivider()
 		-- Memory footer: refresh only while this menu is open (UpdateAddOnMemoryUsage is costly).
 		do
-			local memTicker
-			local function StopMem()
-				if memTicker then memTicker:Cancel(); memTicker = nil end
-			end
 			local function Lines()
 				if ns.MemoryFooterLines then return ns.MemoryFooterLines(true) end
 				return "List memory: ~?", "Addon memory: ?"
@@ -1029,10 +1115,13 @@ local function OptionsMenu(owner)
 				if type(w) ~= "number" or w <= 0 then return 0 end
 				return math.ceil(w)
 			end
-			local function Apply(listFS, addonFS)
+			local function Apply(listFS, addonFS, last)
 				local a, b = Lines()
-				listFS:SetText(a or "")
-				addonFS:SetText(b or "")
+				if last and last.a == a and last.b == b and last.w then
+					return last.w, last.h
+				end
+				if not listFS.GetText or listFS:GetText() ~= (a or "") then listFS:SetText(a or "") end
+				if not addonFS.GetText or addonFS:GetText() ~= (b or "") then addonFS:SetText(b or "") end
 				local w = math.max(Measure(listFS), Measure(addonFS))
 				if w > 0 then
 					listFS:SetWidth(w)
@@ -1041,6 +1130,7 @@ local function OptionsMenu(owner)
 				local lineH = 14
 				if listFS.SetHeight then listFS:SetHeight(lineH); addonFS:SetHeight(lineH) end
 				-- pad 8 on the left; 2 px between lines
+				if last then last.a, last.b, last.w, last.h = a, b, w + 8, lineH + 2 + lineH end
 				return w + 8, lineH + 2 + lineH
 			end
 			if root.CreateFrame then
@@ -1051,17 +1141,18 @@ local function OptionsMenu(owner)
 						if not listFS or not addonFS then return end
 						listFS:SetPoint("TOPLEFT", 8, 0)
 						addonFS:SetPoint("TOPLEFT", listFS, "BOTTOMLEFT", 0, -2)
-						local width, height = Apply(listFS, addonFS)
-						StopMem()
+						local last = {}
+						local width, height = Apply(listFS, addonFS, last)
+						StopOptionsMem()
 						if C_Timer and C_Timer.NewTicker then
-							memTicker = C_Timer.NewTicker(2, function()
-								Apply(listFS, addonFS)
+							memTicker = C_Timer.NewTicker(1, function()
+								Apply(listFS, addonFS, last)
 							end)
 						end
 						if menu and menu.SetClosedCallback then
-							menu:SetClosedCallback(StopMem)
+							menu:SetClosedCallback(StopOptionsMem)
 						else
-							frame:SetScript("OnHide", StopMem)
+							frame:SetScript("OnHide", StopOptionsMem)
 						end
 						return width, height
 					end)
@@ -1093,7 +1184,6 @@ local function BuildList()
 		if ns.QueueGapFill then ns.QueueGapFill() end -- GUID gap-fill when the list opens
 		ns.RefreshList()
 	end)
-	tinsert(UISpecialFrames, "IFFList")
 
 	local bg = list:CreateTexture(nil, "BACKGROUND", nil, -6) -- dark, slightly transparent panel
 	bg:SetPoint("TOPLEFT", 2, -2); bg:SetPoint("BOTTOMRIGHT", -2, 2)
@@ -1108,6 +1198,12 @@ local function BuildList()
 	end
 	if list.SetTitle then list:SetTitle("IFF") end
 	CreateFrame("Button", nil, list, "UIPanelCloseButtonDefaultAnchors")
+	-- Hide ourselves; do not call HideUIPanel (protected, and can taint the panel manager).
+	list.onCloseCallback = function()
+		list:Hide()
+		return false
+	end
+	AttachEscClose(list, function(self) self:Hide() end)
 
 	list.count = list:CreateFontString(nil, "OVERLAY", "GameFontNormal") -- gold subtitle, right of the portrait
 	list.count:SetPoint("TOPLEFT", 66, -32)
@@ -1534,6 +1630,12 @@ local function Defer(what, value)
 	regen:RegisterEvent("PLAYER_REGEN_ENABLED")
 end
 
+local function SetTextIf(fs, text)
+	if not fs then return end
+	text = text or ""
+	if fs.GetText and fs:GetText() == text then return end
+	fs:SetText(text)
+end
 local function Ago(t)
 	local d = time() - t
 	if d < 60 then return "now" elseif d < 3600 then return floor(d / 60) .. "m"
@@ -1563,7 +1665,18 @@ ns.ApplyRecentLock = ApplyLock
 
 local function RecentMenu(owner)
 	local c, o = RC(), ns.Opts()
+	-- Row right-click: offer Add/Edit Note for that listed player (menu is not secure; works in combat).
+	local rowE = owner and owner.e
+	local rowKey = rowE and ns.Key and ns.Key(owner.full or ns.DisplayName(rowE) or "")
+	if rowKey and not ns.Entries()[rowKey] then rowKey = nil end
 	MenuUtil.CreateContextMenu(owner, function(_, root)
+		if rowKey and ns.NotePopup then
+			local has = rowE[ns.NOTE] and rowE[ns.NOTE] ~= ""
+			root:CreateButton(has and "Edit Note" or "Add Note", function()
+				ns.NotePopup(rowKey, owner)
+			end)
+			root:CreateDivider()
+		end
 		root:CreateTitle("Recent Players")
 		root:CreateCheckbox("Lock", function() return c.lock end, function() c.lock = not c.lock; ApplyLock() end)
 		root:CreateCheckbox("Click-through when locked", function() return c.click end, function() c.click = not c.click; ApplyLock() end)
@@ -1571,7 +1684,7 @@ local function RecentMenu(owner)
 		do
 			local function MaxN() return ns.RecentMax and ns.RecentMax() or 25 end
 			local maxBtn = root:CreateButton("Recent max entries: " .. MaxN())
-			for _, n in ipairs(ns.RECENT_MAX_CHOICES or { 10, 25, 50 }) do
+			for _, n in ipairs(ns.RECENT_MAX_CHOICES) do
 				maxBtn:CreateRadio(tostring(n), function() return MaxN() == n end, function()
 					o.recentMax = n
 					if ns.RefreshRecent then ns.RefreshRecent() end
@@ -1581,6 +1694,29 @@ local function RecentMenu(owner)
 		root:CreateButton("Hide", function() ns.ShowRecent(false) end)
 	end)
 end
+
+-- Two-step right-click on the header to clear stored recent sightings (not the main list).
+local clearArmed, clearGen, clearTimer = nil, 0, nil
+local function UpdateRecentTitle()
+	if not (recent and recent.title) then return end
+	if clearArmed then
+		recent.title:SetText("Right-click again to clear")
+	elseif recent.stale then
+		recent.title:SetText("Recent |cffff5555(in combat - updates after)|r")
+	else
+		recent.title:SetText("Recent")
+	end
+end
+local function CancelClearArm()
+	clearArmed = nil
+	clearGen = (clearGen or 0) + 1
+	if clearTimer then
+		if clearTimer.Cancel then clearTimer:Cancel() end
+		clearTimer = nil
+	end
+	UpdateRecentTitle()
+end
+ns.CancelRecentClear = CancelClearArm
 
 local function SetStale(stale)
 	if recent.stale == stale then return end
@@ -1594,7 +1730,41 @@ local function SetStale(stale)
 
 		if r.lvl then r.lvl:SetAlpha(a) end
 	end
-	recent.title:SetText(stale and "Recent |cffff5555(in combat - updates after)|r" or "Recent")
+	UpdateRecentTitle()
+end
+
+local function ConfirmClearRecents()
+	local n = ns.ClearRecents and ns.ClearRecents() or 0
+	CancelClearArm()
+	if InCombat() then
+		SetStale(true)
+		Defer("refresh")
+		UpdateRecentTitle()
+	elseif ns.RefreshRecent then
+		ns.RefreshRecent()
+	end
+	if ns.Print then
+		ns.Print("Cleared " .. n .. " recent sighting" .. (n == 1 and "" or "s") .. ".")
+	end
+end
+local function HeaderRightClick()
+	local now = GetTime and GetTime() or 0
+	if clearArmed and (now - clearArmed) < 5 then
+		ConfirmClearRecents()
+		return
+	end
+	clearGen = (clearGen or 0) + 1
+	local gen = clearGen
+	clearArmed = now
+	if clearTimer and clearTimer.Cancel then clearTimer:Cancel() end
+	if C_Timer and C_Timer.After then
+		clearTimer = C_Timer.After(5, function()
+			if gen ~= clearGen then return end
+			clearArmed, clearTimer = nil, nil
+			UpdateRecentTitle()
+		end)
+	end
+	UpdateRecentTitle()
 end
 
 local function RowTooltip(self)
@@ -1608,7 +1778,7 @@ local function RowTooltip(self)
 	if self.e[ns.NOTE] then AddNoteLines(GameTooltip, self.e[ns.NOTE]) end
 	GameTooltip:AddLine("Click to target", 1, 1, 1)
 	if recent.stale then GameTooltip:AddLine("List changed in combat - rows update after combat", 1, 0.4, 0.4) end
-	GameTooltip:AddLine("Right-click: window menu", 0.6, 0.6, 0.6)
+	GameTooltip:AddLine("Right-click: note or window menu", 0.6, 0.6, 0.6)
 	GameTooltip:Show()
 end
 
@@ -1619,7 +1789,7 @@ local function CreateRows()
 		r:SetHeight(ROW_H)
 		r:SetPoint("TOPLEFT", 2, -TOP_PAD - (i - 1) * ROW_H)
 		r:SetPoint("TOPRIGHT", -5, -TOP_PAD - (i - 1) * ROW_H) -- room for the slim scroll indicator
-		-- Left button only ("type1"); right-click has no secure action and opens the window menu instead.
+		-- Left button only ("type1"); right-click has no secure action and opens the row menu (note + window options).
 		r:SetAttribute("type1", "macro")
 		-- Pin to key-up: otherwise SecureActionButton_ShouldUseOnKeyDown falls back to the ActionButtonUseKeyDown CVar
 		-- (SecureTemplates.lua:792-800) and an Up-only registration would never fire when that CVar is on.
@@ -1741,11 +1911,17 @@ end
 local function ApplyRecentYou(r, on)
 	if not r.z then return end
 	if on then
-		r.z:SetText(YOU_TEXT)
-		r.z:SetTextColor(YOU_R, YOU_G, YOU_B)
+		SetTextIf(r.z, YOU_TEXT)
+		if r._you ~= true then
+			r.z:SetTextColor(YOU_R, YOU_G, YOU_B)
+			r._you = true
+		end
 	else
-		r.z:SetText((r.e and r.e[ns.ZONE]) or "")
-		r.z:SetTextColor(0.5, 0.5, 0.5)
+		SetTextIf(r.z, (r.e and r.e[ns.ZONE]) or "")
+		if r._you ~= false then
+			r.z:SetTextColor(0.5, 0.5, 0.5)
+			r._you = false
+		end
 	end
 end
 local function SortSeen(a, b) return a[ns.SEEN] > b[ns.SEEN] end
@@ -1774,7 +1950,7 @@ function ns.RefreshRecent()
 			local r = rows[i]
 			local want = i <= fit and rtmp[off + i] or nil
 			if r.e ~= want or (r.e and ns.Entries()[ns.Key(r.full)] ~= r.e) then changed = true end
-			if r.e and r.e[ns.SEEN] then r.t:SetText(Ago(r.e[ns.SEEN])) end
+			if r.e and r.e[ns.SEEN] then SetTextIf(r.t, Ago(r.e[ns.SEEN])) end
 			local k = r.full and ns.Key(r.full)
 			ApplyRecentYou(r, k and ns.IsTargetingMe and ns.IsTargetingMe(k))
 			LayoutRecentRow(r)
@@ -1789,23 +1965,31 @@ function ns.RefreshRecent()
 	for i = 1, #rows do
 		local r = rows[i]
 		local e = i <= fit and rtmp[off + i] or nil
+		local prevE, prevFull = r.e, r.full
 		r.e = e
 		if e then
-			r.full = ns.DisplayName(e)
-			r:SetAttribute("macrotext", "/targetexact " .. r.full:gsub("[\r\n;]", ""))
-			r.n:SetText(ns.Color(e[1], r.full) .. ((ns.RecentFactionTag and ns.RecentFactionTag(e)) or ""))
-			if r.z then r.z:SetText(e[ns.ZONE] or "") end
-			r.t:SetText(Ago(e[ns.SEEN]))
-			if ns.ApplyClassIcon then ns.ApplyClassIcon(r.ci, e[ns.CLASS]) end
-			if r.lvl then r.lvl:SetText(ns.LevelText and ns.LevelText(e) or "") end
+			local full = ns.DisplayName(e)
+			local nameTxt = ns.Color(e[1], full) .. ((ns.RecentFactionTag and ns.RecentFactionTag(e)) or "")
+			local macro = "/targetexact " .. full:gsub("[\r\n;]", "")
+			local same = prevE == e and prevFull == full
+			r.full = full
+			if not r.GetAttribute or r:GetAttribute("macrotext") ~= macro then
+				r:SetAttribute("macrotext", macro)
+			end
+			SetTextIf(r.n, nameTxt)
+			SetTextIf(r.t, Ago(e[ns.SEEN]))
+			if r.lvl then SetTextIf(r.lvl, ns.LevelText and ns.LevelText(e) or "") end
+			if not same and ns.ApplyClassIcon then ns.ApplyClassIcon(r.ci, e[ns.CLASS]) end
 			ApplyRecentYou(r, ns.IsTargetingMe and ns.IsTargetingMe(ns.Key(r.full)))
 			LayoutRecentRow(r)
 			r:Show()
 		else
 			r.full = nil
-			r:SetAttribute("macrotext", nil)
+			if not r.GetAttribute or r:GetAttribute("macrotext") ~= nil then
+				r:SetAttribute("macrotext", nil)
+			end
 			if r.ci then r.ci:Hide() end
-			if r.lvl then r.lvl:SetText(""); r.lvl:Hide() end
+			if r.lvl then SetTextIf(r.lvl, ""); r.lvl:Hide() end
 			ApplyRecentYou(r, false)
 			r:Hide()
 		end
@@ -1867,11 +2051,24 @@ local function BuildRecent()
 		ns.RefreshRecent()
 		if not ticker then ticker = C_Timer.NewTicker(30, ns.RefreshRecent) end
 	end)
-	recent:SetScript("OnHide", function() if ticker then ticker:Cancel(); ticker = nil end end)
+	recent:SetScript("OnHide", function()
+		if ticker then ticker:Cancel(); ticker = nil end
+		CancelClearArm()
+	end)
+	-- Own ESC handling (IFFRecent is never in UISpecialFrames: Hide is protected in combat
+	-- because of the secure target rows).
+	AttachEscClose(recent, function()
+		if InCombat() then
+			Defer("show", false)
+			if ns.Print then ns.Print("Recent window will close after combat.") end
+		else
+			ns.ShowRecent(false)
+		end
+	end)
 	recent.title = recent:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
 	recent.title:SetPoint("TOPLEFT", 6, -5); recent.title:SetText("Recent"); recent.title:SetAlpha(0.7)
 	-- Header strip: left-click toggles the main list (an unprotected window, so this works in combat too);
-	-- drag moves the Recent window (out of combat only); right-click opens the window menu.
+	-- drag moves the Recent window (out of combat only); right-click is a two-step clear of Recent sightings.
 	local head = CreateFrame("Button", nil, recent)
 	head:SetPoint("TOPLEFT", 0, 0); head:SetPoint("TOPRIGHT", 0, 0); head:SetHeight(TOP_PAD - 2)
 	head:SetFrameLevel(recent:GetFrameLevel() + 3)
@@ -1885,12 +2082,16 @@ local function BuildRecent()
 	head:SetScript("OnDragStop", function() recent:StopMovingOrSizing(); SaveRecent() end)
 	head:SetScript("OnClick", function(self, button)
 		if self.moved then self.moved = nil; return end
-		if button == "RightButton" then RecentMenu(self) else ns.ToggleList() end
+		if button == "RightButton" then HeaderRightClick() else ns.ToggleList() end
 	end)
 	head:SetScript("OnEnter", function(self)
 		GameTooltip:SetOwner(self, "ANCHOR_TOP")
 		GameTooltip:SetText("Click to open IFF list")
-		GameTooltip:AddLine("Right-click: menu" .. (RC().lock and "" or " · Drag: move"), 0.6, 0.6, 0.6)
+		if clearArmed then
+			GameTooltip:AddLine("Right-click again to clear Recent", 1, 0.85, 0.4)
+		else
+			GameTooltip:AddLine("Right-click: clear Recent" .. (RC().lock and "" or " · Drag: move"), 0.6, 0.6, 0.6)
+		end
 		GameTooltip:Show()
 	end)
 	head:SetScript("OnLeave", GameTooltip_Hide)
