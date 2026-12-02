@@ -466,21 +466,51 @@ local function NameTip(row)
 	GameTooltip:Show()
 end
 
--- Close IFF windows on Escape without writing UISpecialFrames. CloseSpecialWindows
--- (AddOnPost in TryHandleGameMenuEsc) iterates that table and :Hide()s each frame;
--- inserting our name would taint a table the Esc path reads. We also never call
--- RegisterGameMenuEscHandler (it would taint the handlers table read at
--- Blizzard_GameMenuEsc.lua:99-101). Frames use OnKeyDown + SetPropagateKeyboardInput
--- so non-ESC keys still reach the game.
+-- Close dialog-style IFF windows on Escape without writing UISpecialFrames.
+-- CloseSpecialWindows (AddOnPost in TryHandleGameMenuEsc) iterates that table
+-- and :Hide()s each frame; inserting our name would taint a table the Esc path
+-- reads. We also never call RegisterGameMenuEscHandler (it would taint the
+-- handlers table read at Blizzard_GameMenuEsc.lua:99-101).
+-- Propagation defaults to true and is only set false for Escape, only out of
+-- combat (SetPropagateKeyboardInput is protected in combat on some frames).
+-- On hide we set it back to true so a later show never starts with propagation off.
+-- Recent is a HUD with secure children: never EnableKeyboard or OnKeyDown there.
 local function AttachEscClose(frame, closeFn)
 	if not frame or not frame.SetScript then return end
+	local function Propagate(self, on)
+		if not self.SetPropagateKeyboardInput then return end
+		-- Never set false in combat (protected / can stick). Always try to set true.
+		if not on and InCombatLockdown and InCombatLockdown() then return end
+		if InCombatLockdown and InCombatLockdown() then
+			pcall(self.SetPropagateKeyboardInput, self, true)
+			return
+		end
+		self:SetPropagateKeyboardInput(on and true or false)
+	end
 	if frame.EnableKeyboard then frame:EnableKeyboard(true) end
+	Propagate(frame, true)
+	local prevShow = frame.GetScript and frame:GetScript("OnShow")
+	frame:SetScript("OnShow", function(self, ...)
+		if prevShow then prevShow(self, ...) end
+		Propagate(self, true)
+	end)
+	local prevHide = frame.GetScript and frame:GetScript("OnHide")
+	frame:SetScript("OnHide", function(self, ...)
+		if prevHide then prevHide(self, ...) end
+		Propagate(self, true)
+	end)
 	frame:SetScript("OnKeyDown", function(self, key)
 		if key == "ESCAPE" then
-			if self.SetPropagateKeyboardInput then self:SetPropagateKeyboardInput(false) end
+			if not (InCombatLockdown and InCombatLockdown()) then
+				Propagate(self, false)
+			end
 			closeFn(self)
-		elseif self.SetPropagateKeyboardInput then
-			self:SetPropagateKeyboardInput(true)
+			-- If the frame is still shown, do not leave propagation off.
+			if self.IsShown and self:IsShown() then
+				Propagate(self, true)
+			end
+		else
+			Propagate(self, true)
 		end
 	end)
 end
@@ -943,11 +973,11 @@ function ns.ShowNukeConfirm()
 		accept:SetText(ACCEPT or "Accept")
 		accept:SetScript("OnClick", function() DoNuke() end)
 		nukePop.accept = accept
-		AttachEscClose(nukePop, function(self) self:Hide() end)
 		nukePop:SetScript("OnHide", function(self)
 			if self.eb and self.eb.ClearFocus then self.eb:ClearFocus() end
 			if self.eb and self.eb.SetText then self.eb:SetText("") end
 		end)
+		AttachEscClose(nukePop, function(self) self:Hide() end)
 	end
 	local count = n == 1 and "1 player" or (n .. " players")
 	nukePop.body:SetText("You are about to delete " .. count .. " from your IFF list.\n\n|cffff2020This cannot be undone.|r\n\nType NUKE in the box below to enable Accept.")
@@ -2055,16 +2085,8 @@ local function BuildRecent()
 		if ticker then ticker:Cancel(); ticker = nil end
 		CancelClearArm()
 	end)
-	-- Own ESC handling (IFFRecent is never in UISpecialFrames: Hide is protected in combat
-	-- because of the secure target rows).
-	AttachEscClose(recent, function()
-		if InCombat() then
-			Defer("show", false)
-			if ns.Print then ns.Print("Recent window will close after combat.") end
-		else
-			ns.ShowRecent(false)
-		end
-	end)
+	-- Do not EnableKeyboard / OnKeyDown on Recent: it has secure target rows, and
+	-- SetPropagateKeyboardInput is protected in combat. Esc must not close this HUD.
 	recent.title = recent:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
 	recent.title:SetPoint("TOPLEFT", 6, -5); recent.title:SetText("Recent"); recent.title:SetAlpha(0.7)
 	-- Header strip: left-click toggles the main list (an unprotected window, so this works in combat too);

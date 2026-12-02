@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.2 (2026-12-01)
+
+### Fixed
+
+- The Recent window no longer captures the keyboard. Opening it could swallow movement and ability keys until you pressed Escape (which also closed the window). Recent is a HUD: Escape does not close it. Hide it from Options or the Recent window menu.
+- Escape in combat no longer queued Recent to hide after combat, which is why the window could disappear on its own.
+
+
 ## 1.3.1 (2026-12-01)
 
 ### Added
